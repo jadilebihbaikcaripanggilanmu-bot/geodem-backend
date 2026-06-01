@@ -1,6 +1,5 @@
 import math
 import os
-import tempfile
 from typing import Any, Dict, List
 
 import numpy as np
@@ -12,6 +11,7 @@ from pydantic import BaseModel, Field
 from rasterio.io import MemoryFile
 from rasterio.mask import mask as raster_mask
 from rasterio.transform import xy
+from scipy.interpolate import Rbf, griddata
 from shapely.geometry import mapping, shape
 from shapely.geometry.base import BaseGeometry
 
@@ -19,7 +19,7 @@ from shapely.geometry.base import BaseGeometry
 app = FastAPI(
     title="GeoDEM Interpolation API",
     description="Backend API untuk GeoDEM Interpolation Lab",
-    version="0.2.0",
+    version="0.3.0",
 )
 
 app.add_middleware(
@@ -44,13 +44,30 @@ SUPPORTED_DEM_TYPES = {
     "COP90": "Copernicus Global DSM 90m",
 }
 
-MAX_AOI_KM2 = float(os.getenv("MAX_AOI_KM2", "50"))
+SUPPORTED_INTERPOLATION_METHODS = {
+    "nearest": "Nearest Neighbor",
+    "linear": "Linear",
+    "cubic": "Cubic",
+    "rbf_multiquadric": "RBF Multiquadric",
+    "rbf_thin_plate": "RBF Thin Plate",
+}
+
+# Default sekarang 1000 km².
+# Bisa tetap dioverride dari Hugging Face Variables pakai MAX_AOI_KM2.
+MAX_AOI_KM2 = float(os.getenv("MAX_AOI_KM2", "1000"))
 
 
 class DEMRequest(BaseModel):
     dem_type: str = Field(default="SRTMGL1")
     aoi_geojson: Dict[str, Any]
     grid_max_size: int = Field(default=160, ge=50, le=250)
+
+    # original = DEM asli hasil clip
+    # interpolate = surface baru hasil interpolasi dari titik elevasi DEM
+    process_mode: str = Field(default="original")
+
+    interpolation_method: str = Field(default="linear")
+    max_sample_points: int = Field(default=2500, ge=500, le=6000)
 
 
 def normalize_geojson_to_geometry(aoi_geojson: Dict[str, Any]) -> BaseGeometry:
@@ -100,10 +117,6 @@ def normalize_geojson_to_geometry(aoi_geojson: Dict[str, Any]) -> BaseGeometry:
 
 
 def estimate_bbox_area_km2(west: float, south: float, east: float, north: float) -> float:
-    """
-    Estimasi luas bbox dalam km².
-    Ini bukan luas geodetik presisi, tapi cukup untuk limit performa backend.
-    """
     lat_mid = (south + north) / 2
     km_per_degree_lat = 111.32
     km_per_degree_lon = 111.32 * math.cos(math.radians(lat_mid))
@@ -185,6 +198,7 @@ def fetch_dem_from_opentopography(
         )
 
     content_type = response.headers.get("content-type", "")
+
     if "text" in content_type.lower() and b"Error" in response.content[:1000]:
         raise HTTPException(
             status_code=502,
@@ -205,7 +219,7 @@ def clean_array(arr: np.ndarray, nodata_value: Any) -> np.ndarray:
 
     arr[~np.isfinite(arr)] = np.nan
 
-    # Beberapa DEM bisa punya nilai ekstrem/nodata aneh.
+    # Filter nilai ekstrem/nodata aneh.
     arr[arr < -500] = np.nan
     arr[arr > 10000] = np.nan
 
@@ -269,6 +283,122 @@ def downsample_grid(
         "rows": int(sampled.shape[0]),
         "cols": int(sampled.shape[1]),
         "downsample_step": int(step),
+        "source": "original_dem",
+    }
+
+
+def array_to_sample_points(
+    arr: np.ndarray,
+    transform: rasterio.Affine,
+    max_sample_points: int,
+) -> Dict[str, np.ndarray]:
+    rows, cols = np.where(np.isfinite(arr))
+    values = arr[rows, cols]
+
+    if values.size == 0:
+        raise HTTPException(status_code=422, detail="Tidak ada titik elevasi valid untuk interpolasi.")
+
+    # Sampling deterministik agar griddata/RBF tidak terlalu berat.
+    if values.size > max_sample_points:
+        sample_index = np.linspace(0, values.size - 1, max_sample_points).astype(int)
+        rows = rows[sample_index]
+        cols = cols[sample_index]
+        values = values[sample_index]
+
+    xs, ys = xy(transform, rows, cols, offset="center")
+
+    return {
+        "x": np.array(xs, dtype="float64"),
+        "y": np.array(ys, dtype="float64"),
+        "z": values.astype("float64"),
+    }
+
+
+def interpolate_surface_grid(
+    arr: np.ndarray,
+    transform: rasterio.Affine,
+    method: str,
+    grid_size: int,
+    max_sample_points: int,
+) -> Dict[str, Any]:
+    method = method.lower()
+
+    if method not in SUPPORTED_INTERPOLATION_METHODS:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Metode interpolasi tidak didukung.",
+                "supported_interpolation_methods": SUPPORTED_INTERPOLATION_METHODS,
+            },
+        )
+
+    # RBF lebih berat, jadi sample points otomatis dibatasi.
+    if method.startswith("rbf"):
+        max_sample_points = min(max_sample_points, 1800)
+
+    pts = array_to_sample_points(arr, transform, max_sample_points)
+
+    x = pts["x"]
+    y = pts["y"]
+    z = pts["z"]
+
+    xi = np.linspace(np.nanmin(x), np.nanmax(x), grid_size)
+    yi = np.linspace(np.nanmax(y), np.nanmin(y), grid_size)
+    grid_x, grid_y = np.meshgrid(xi, yi)
+
+    if method in ["nearest", "linear", "cubic"]:
+        grid_z = griddata(
+            points=(x, y),
+            values=z,
+            xi=(grid_x, grid_y),
+            method=method,
+        )
+
+        # Linear/cubic sering punya NaN di pinggir convex hull.
+        # Isi NaN pinggir pakai nearest supaya surface tetap utuh.
+        if np.isnan(grid_z).any() and method in ["linear", "cubic"]:
+            nearest_z = griddata(
+                points=(x, y),
+                values=z,
+                xi=(grid_x, grid_y),
+                method="nearest",
+            )
+            grid_z = np.where(np.isnan(grid_z), nearest_z, grid_z)
+
+    elif method == "rbf_multiquadric":
+        rbf = Rbf(x, y, z, function="multiquadric", smooth=0)
+        grid_z = rbf(grid_x, grid_y)
+
+    elif method == "rbf_thin_plate":
+        rbf = Rbf(x, y, z, function="thin_plate", smooth=0)
+        grid_z = rbf(grid_x, grid_y)
+
+    else:
+        raise HTTPException(status_code=400, detail="Metode interpolasi tidak valid.")
+
+    grid_z = grid_z.astype("float64")
+    grid_z[~np.isfinite(grid_z)] = np.nan
+
+    z_values: List[List[Any]] = []
+    for row in grid_z:
+        z_row = []
+        for value in row:
+            if np.isfinite(value):
+                z_row.append(round(float(value), 3))
+            else:
+                z_row.append(None)
+        z_values.append(z_row)
+
+    return {
+        "x": [round(float(v), 7) for v in xi],
+        "y": [round(float(v), 7) for v in yi],
+        "z": z_values,
+        "rows": int(grid_z.shape[0]),
+        "cols": int(grid_z.shape[1]),
+        "downsample_step": None,
+        "source": "interpolated_surface",
+        "interpolation_method": method,
+        "sample_points_used": int(len(z)),
     }
 
 
@@ -300,8 +430,6 @@ def process_dem_request(payload: DEMRequest) -> Dict[str, Any]:
     try:
         with MemoryFile(dem_bytes) as memfile:
             with memfile.open() as src:
-                # OpenTopography Global DEM umumnya WGS84 lon-lat.
-                # AOI GeoJSON dari Leaflet juga lon-lat.
                 clipped_image, clipped_transform = raster_mask(
                     src,
                     [mapping(geom)],
@@ -313,10 +441,44 @@ def process_dem_request(payload: DEMRequest) -> Dict[str, Any]:
                 cleaned = clean_array(clipped_arr, src.nodata)
 
                 statistics = raster_to_statistics(cleaned)
-                grid = downsample_grid(cleaned, clipped_transform, payload.grid_max_size)
+
+                process_mode = payload.process_mode.lower()
+
+                if process_mode == "original":
+                    grid = downsample_grid(
+                        arr=cleaned,
+                        transform=clipped_transform,
+                        grid_max_size=payload.grid_max_size,
+                    )
+                    interpolation_info = None
+
+                elif process_mode == "interpolate":
+                    method = payload.interpolation_method.lower()
+
+                    grid = interpolate_surface_grid(
+                        arr=cleaned,
+                        transform=clipped_transform,
+                        method=method,
+                        grid_size=payload.grid_max_size,
+                        max_sample_points=payload.max_sample_points,
+                    )
+
+                    interpolation_info = {
+                        "method": method,
+                        "method_name": SUPPORTED_INTERPOLATION_METHODS.get(method),
+                        "sample_points_used": grid.get("sample_points_used"),
+                    }
+
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="process_mode harus 'original' atau 'interpolate'.",
+                    )
 
                 return {
                     "status": "success",
+                    "process_mode": process_mode,
+                    "interpolation": interpolation_info,
                     "dem_type": dem_type,
                     "dem_name": SUPPORTED_DEM_TYPES[dem_type],
                     "aoi": {
@@ -353,7 +515,7 @@ def root():
         "app": "GeoDEM Interpolation API",
         "status": "running",
         "message": "Backend is online",
-        "version": "0.2.0",
+        "version": "0.3.0",
     }
 
 
@@ -366,6 +528,7 @@ def health():
 def dem_sources():
     return {
         "supported_dem_types": SUPPORTED_DEM_TYPES,
+        "supported_interpolation_methods": SUPPORTED_INTERPOLATION_METHODS,
         "max_aoi_km2": MAX_AOI_KM2,
     }
 
@@ -376,10 +539,12 @@ def dem_process(payload: DEMRequest):
 
 
 @app.get("/dem/sample-tambora")
-def dem_sample_tambora(dem_type: str = "SRTMGL1", grid_max_size: int = 140):
-    """
-    Real test endpoint: ambil DEM asli dari OpenTopography untuk area kecil Gunung Tambora.
-    """
+def dem_sample_tambora(
+    dem_type: str = "SRTMGL1",
+    grid_max_size: int = 140,
+    process_mode: str = "original",
+    interpolation_method: str = "linear",
+):
     sample_aoi = {
         "type": "Polygon",
         "coordinates": [
@@ -397,6 +562,9 @@ def dem_sample_tambora(dem_type: str = "SRTMGL1", grid_max_size: int = 140):
         dem_type=dem_type,
         aoi_geojson=sample_aoi,
         grid_max_size=grid_max_size,
+        process_mode=process_mode,
+        interpolation_method=interpolation_method,
+        max_sample_points=2500,
     )
 
     return process_dem_request(payload)
