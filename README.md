@@ -1,3 +1,14 @@
+---
+title: GeoDEM Interpolation API
+emoji: 🌋
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+license: mit
+---
+
 # GeoDEM Interpolation API
 
 Backend API untuk project GeoDEM Interpolation Lab.
@@ -20,6 +31,13 @@ pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
+## Docker Run
+
+```bash
+docker build -t geodem-backend .
+docker run -p 7860:7860 geodem-backend
+```
+
 ## Deployment
 
-Backend ini akan dideploy ke Render sebagai FastAPI Web Service.
+Backend ini dideploy ke Hugging Face Spaces menggunakan Docker.
